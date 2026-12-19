@@ -70,7 +70,7 @@ for postal, name, state, lat, lon in candidates:
             print(f"Skip {postal} ({state}): {e}")
             cache[key] = (None, 0.0)
     elev_ft, snow_in = cache[key]
-    if elev_ft is not None and elev_ft < 1000 and snow_in >= MIN_SNOW_IN:
+    if elev_ft is not None and elev_ft < 1000 and round(elev_ft) < 1000 and snow_in >= MIN_SNOW_IN:
         rows.append((round(snow_in, 2), postal, name, state, round(elev_ft), lat, lon))
 
 rows.sort(key=lambda r: r[0], reverse=True)
@@ -119,7 +119,7 @@ TEMPLATE = """<!doctype html>
 @media (prefers-color-scheme: dark){:root{--bg:#0b1020;--card:#131a2e;--text:#e5ecf9;--muted:#8fa0bf;--line:#243049;--accent:#60a5fa;--bar1:#1e3a5f;--bar2:#2563eb;--zebra:#161f36;--hover:#1b2a4a;--pill:#27335a;--pilltext:#c7d2fe;--hero1:#0f1f4d;--hero2:#0369a1;--shadow:0 1px 2px rgba(0,0,0,.4),0 8px 24px rgba(0,0,0,.35)}}
 *{box-sizing:border-box}
 body{font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);margin:0;line-height:1.45}
-.hero{background:linear-gradient(135deg,var(--hero1),var(--hero2));color:#fff;padding:2.5rem 1rem 5.5rem;position:relative;overflow:hidden}
+.hero{background:radial-gradient(circle at 82% 18%,rgba(125,211,252,.28),transparent 42%),linear-gradient(135deg,var(--hero1),var(--hero2));color:#fff;padding:2.75rem 1rem 5.75rem;position:relative;overflow:hidden}
 .hero:before,.hero:after{content:"";position:absolute;border-radius:50%;background:rgba(255,255,255,.07)}
 .hero:before{width:320px;height:320px;right:-80px;top:-120px}
 .hero:after{width:200px;height:200px;left:-60px;bottom:-110px}
@@ -129,11 +129,12 @@ h1{font-size:clamp(1.7rem,4vw,2.5rem);margin:0 0 .5rem;letter-spacing:-.03em;lin
 .sub{margin:0;opacity:.9;max-width:560px}
 main{max-width:960px;margin:-3.5rem auto 0;padding:0 1rem 2.5rem;position:relative}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.75rem;margin-bottom:1rem}
-.stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:.9rem 1rem;box-shadow:var(--shadow)}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:.95rem 1.05rem;box-shadow:var(--shadow);transition:transform .15s ease,box-shadow .15s ease}
+.stat:hover{transform:translateY(-2px);box-shadow:0 4px 12px rgba(15,23,42,.08),0 14px 28px rgba(15,23,42,.09)}
 .sv{font-size:1.3rem;font-weight:700;letter-spacing:-.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sl{font-size:.72rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-top:.15rem}
 .panel{background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow);overflow:hidden}
-.toolbar{display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;justify-content:space-between;padding:.85rem 1rem;border-bottom:1px solid var(--line)}
+.toolbar{display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;justify-content:space-between;padding:.9rem 1.1rem;border-bottom:1px solid var(--line);background:var(--zebra)}
 .search{position:relative;flex:1 1 240px;max-width:360px}
 .search svg{position:absolute;left:.7rem;top:50%;transform:translateY(-50%);width:16px;height:16px;color:var(--muted)}
 input#q{width:100%;padding:.55rem .75rem .55rem 2.1rem;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);font-size:.95rem;outline:none}
@@ -156,14 +157,14 @@ tbody tr:hover{background:var(--hover)}
 tbody tr:last-child td{border-bottom:0}
 .num{text-align:right;font-variant-numeric:tabular-nums}
 th.num{text-align:right}
-.rank{width:3.2rem;color:var(--muted);font-weight:600}
-.rank.t1,.rank.t2,.rank.t3{color:#fff;font-weight:700;text-shadow:0 1px 1px rgba(0,0,0,.25)}
+.rank{width:3.4rem;color:var(--muted);font-weight:600;text-align:center}
+.rank.t1,.rank.t2,.rank.t3{color:#fff;font-weight:700;text-shadow:0 1px 2px rgba(0,0,0,.25)}
 .rank.t1{background:radial-gradient(circle at center,var(--gold) 0 .85rem,transparent .9rem)}
 .rank.t2{background:radial-gradient(circle at center,var(--silver) 0 .85rem,transparent .9rem)}
 .rank.t3{background:radial-gradient(circle at center,var(--bronze) 0 .85rem,transparent .9rem)}
-.rank.t1,.rank.t2,.rank.t3{background-repeat:no-repeat;background-position:right .55rem center;background-size:1.8rem 1.8rem}
+.rank.t1,.rank.t2,.rank.t3{background-repeat:no-repeat;background-position:center;background-size:1.85rem 1.85rem}
 .snow{position:relative;min-width:150px}
-.snow .bar{position:absolute;left:.4rem;top:22%;bottom:22%;background:linear-gradient(90deg,var(--bar1),var(--bar2));border-radius:6px;opacity:.85;max-width:calc(100% - .8rem)}
+.snow .bar{position:absolute;left:.5rem;top:20%;bottom:20%;background:linear-gradient(90deg,var(--bar1),var(--bar2));border-radius:7px;opacity:.7;max-width:calc(100% - 1rem);transition:width .25s ease}
 .snow .val{position:relative;font-weight:700;padding-right:.2rem}
 .snow small{font-weight:500;color:var(--muted);margin-left:.2rem;font-size:.72rem}
 .zip{color:var(--muted);font-variant-numeric:tabular-nums}
@@ -192,7 +193,7 @@ footer{color:var(--muted);font-size:.78rem;margin-top:1rem;text-align:center}
 </div>
 <div class="scroll"><table>
 <thead><tr>
-<th class="num nosort">#</th>
+<th class="nosort" style="text-align:center">#</th>
 <th class="num desc" data-k="1" data-t="n">Snow</th>
 <th data-k="2" data-t="s">ZIP</th>
 <th data-k="3" data-t="s">Place</th>
