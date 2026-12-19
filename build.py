@@ -83,23 +83,39 @@ def sum_snow_in_window(vals, window_start, window_end):
 
 
 def sample_places(places_list, limit):
-    """Evenly sample across states and 1-degree lat/lon buckets when nationwide."""
+    """Evenly sample across all states first, then 1-degree lat/lon buckets within each state."""
     if not places_list:
         return []
-    buckets = defaultdict(list)
+    by_state = defaultdict(lambda: defaultdict(list))
     for p in places_list:
-        # Bucket by state and rounded 1-degree grid cell for even geographic spread
-        bkey = (p[2], int(round(p[3])), int(round(p[4])))
-        buckets[bkey].append(p)
-    # Round-robin across buckets so dense regions do not dominate
-    ordered_keys = sorted(buckets.keys())
+        # Group by state, then rounded 1-degree grid cell for even geographic spread
+        bkey = (int(round(p[3])), int(round(p[4])))
+        by_state[p[2]][bkey].append(p)
+    # Round-robin across each state's own grid buckets so one state covers all regions
+    state_queues = {}
+    for st, buckets in by_state.items():
+        ordered_cells = sorted(buckets.keys())
+        q = []
+        idx = 0
+        while True:
+            added = False
+            for c in ordered_cells:
+                if idx < len(buckets[c]):
+                    q.append(buckets[c][idx])
+                    added = True
+            if not added:
+                break
+            idx += 1
+        state_queues[st] = q
+    # Round-robin across states so all 48 states + DC are covered within max_points
+    ordered_states = sorted(state_queues.keys())
     sampled = []
     idx = 0
     while len(sampled) < limit:
         added = False
-        for k in ordered_keys:
-            if idx < len(buckets[k]):
-                sampled.append(buckets[k][idx])
+        for st in ordered_states:
+            if idx < len(state_queues[st]):
+                sampled.append(state_queues[st][idx])
                 added = True
                 if len(sampled) >= limit:
                     break
