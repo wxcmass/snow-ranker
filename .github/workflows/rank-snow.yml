@@ -1,6 +1,9 @@
 name: Rank Low-Elevation Snow
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       state:
@@ -29,17 +32,37 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+
+      - uses: mamba-org/setup-micromamba@v2
         with:
-          python-version: "3.12"
+          condarc: |
+            channels:
+              - conda-forge
+          create-args: >-
+            python=3.12
+            grib2io
+            numpy
+
+      - name: Restore elevation cache
+        uses: actions/cache@v4
+        with:
+          path: elevation_cache.json
+          key: elev-cache-${{ github.run_id }}
+          restore-keys: |
+            elev-cache-
+
       - name: Build snow leaderboard
+        shell: bash -el {0}
         env:
           STATE_FILTER: ${{ inputs.state }}
+          NWS_USER_AGENT: "LowElevationSnowRanker/2.0 (https://github.com/wxcmass/snow-ranker; ryan104@pm.me)"
         run: python build.py
+
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v4
         with:
           path: public
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
