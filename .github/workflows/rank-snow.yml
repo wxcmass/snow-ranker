@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       state:
-        description: "Two-letter state code (blank for all)"
+        description: "Two-letter state code (leave blank for all)"
         required: false
-        default: "MA"
+        default: ""
   schedule:
     - cron: "17 */4 * * *"
 
@@ -40,7 +40,8 @@ jobs:
           import csv, io, json, os, time, urllib.request, zipfile
 
           ua = "(snow-ranker, user@example.com)"
-          state_filter = (os.environ.get("STATE_FILTER") or "").strip().upper() or "MA"
+          state_filter = (os.environ.get("STATE_FILTER") or "").strip().upper()
+          max_points = 120 if not state_filter else 80
           rows = []
 
           try:
@@ -52,16 +53,27 @@ jobs:
               places = [
                   (r[1], r[2], r[4], float(r[9]), float(r[10]))
                   for r in csv.reader(txt, delimiter="\t")
-                  if len(r) >= 11 and r[4] == state_filter and r[9] and r[10]
+                  if len(r) >= 11 and r[9] and r[10] and (not state_filter or r[4] == state_filter)
               ]
           except Exception as e:
               print("GeoNames error:", e)
               places = []
 
+          # Spread nationwide when blank; otherwise keep state order
+          if not state_filter and places:
+              step = max(1, len(places) // (max_points * 3))
+              candidates = places[::step]
+          else:
+              candidates = places
+
           cache = {}
-          for postal, name, state, lat, lon in places[:80]:
-              key = f"{lat:.2f},{lon:.2f}"
+          fetched = 0
+          for postal, name, state, lat, lon in candidates:
+              key = f"{round(lat * 4) / 4:.2f},{round(lon * 4) / 4:.2f}"
               if key not in cache:
+                  if fetched >= max_points:
+                      continue
+                  fetched += 1
                   try:
                       p_req = urllib.request.Request(
                           f"https://api.weather.gov/points/{lat},{lon}",
@@ -81,7 +93,7 @@ jobs:
                       cache[key] = (elev_ft, snow_in)
                       time.sleep(0.15)
                   except Exception as e:
-                      print(f"Skip {postal}: {e}")
+                      print(f"Skip {postal} ({state}): {e}")
                       cache[key] = (None, 0.0)
               elev_ft, snow_in = cache[key]
               if elev_ft is not None and elev_ft < 1000:
@@ -92,14 +104,16 @@ jobs:
               f"<tr><td>{s}</td><td>{z}</td><td>{n}, {st}</td><td>{e} ft</td></tr>"
               for s, z, n, st, e in rows
           ) or "<tr><td colspan='4'>No rows returned on this run.</td></tr>"
+          scope_label = state_filter or "All US States (sampled)"
           html = f"""<!doctype html><meta charset="utf-8"><title>Low-Elevation Snow Ranker</title>
           <style>body{{font-family:system-ui,sans-serif;max-width:820px;margin:2rem auto;padding:0 1rem}}table{{width:100%;border-collapse:collapse}}th,td{{border-bottom:1px solid #ddd;padding:.5rem;text-align:left}}</style>
           <h1>ZIP Codes Under 1,000 ft Ranked by NWS Snow</h1>
+          <p>Scope: {scope_label}</p>
           <table><thead><tr><th>Snow (in)</th><th>ZIP</th><th>Place</th><th>Elevation</th></tr></thead><tbody>{trs}</tbody></table>"""
           os.makedirs("public", exist_ok=True)
           with open("public/index.html", "w", encoding="utf-8") as f:
               f.write(html)
-          print(f"Wrote public/index.html with {len(rows)} rows")
+          print(f"Wrote public/index.html with {len(rows)} rows ({scope_label})")
           EOF
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
