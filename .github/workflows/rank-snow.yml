@@ -108,7 +108,7 @@ jobs:
                       print(f"Skip {postal} ({state}): {e}")
                       cache[key] = (None, 0.0)
               elev_ft, snow_in = cache[key]
-              if elev_ft is not None and elev_ft < 1000:
+              if elev_ft is not None and elev_ft < 1000 and snow_in >= 0.5:
                   rows.append((round(snow_in, 2), postal, name, state, round(elev_ft), lat, lon))
 
           rows.sort(key=lambda r: r[0], reverse=True)
