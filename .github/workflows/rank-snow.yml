@@ -33,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-- uses: mamba-org/setup-micromamba@v2
+      - uses: mamba-org/setup-micromamba@v2
         with:
           environment-name: snow
           condarc: |
@@ -56,7 +56,7 @@ jobs:
         shell: bash -el {0}
         env:
           STATE_FILTER: ${{ inputs.state }}
-          NWS_USER_AGENT: "LowElevationSnowRanker/2.0 (https://github.com/wxcmass/snow-ranker; ryan104@pm.me)"
+          NWS_USER_AGENT: "LowElevationSnowRanker/2.0 (https://github.com/wxcmass/YOUR-REPO-NAME; YOUR-EMAIL@example.com)"
         run: python build.py
 
       - name: Upload Pages artifact
