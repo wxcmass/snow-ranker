@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   build-and-publish:
-    timeout-minutes: 5
+    timeout-minutes: 15
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -37,11 +37,12 @@ jobs:
           STATE_FILTER: ${{ inputs.state }}
         run: |
           python - <<'EOF'
-          import csv, io, json, os, time, urllib.request, zipfile
+          import csv, html, io, json, os, time, urllib.request, zipfile
+          from datetime import datetime, timezone
 
           ua = "(snow-ranker, user@example.com)"
           state_filter = (os.environ.get("STATE_FILTER") or "").strip().upper()
-          max_points = 120 if not state_filter else 80
+          max_points = 160 if not state_filter else 100
           rows = []
 
           try:
@@ -80,15 +81,16 @@ jobs:
                           headers={"User-Agent": ua, "Accept": "application/geo+json"},
                       )
                       pt = json.loads(urllib.request.urlopen(p_req, timeout=8).read())
-                      elev_m = pt["properties"].get("elevation", {}).get("value")
-                      elev_ft = (elev_m * 3.28084) if elev_m is not None else 0.0
                       grid_url = pt["properties"]["forecastGridData"]
                       g_req = urllib.request.Request(
                           grid_url,
                           headers={"User-Agent": ua, "Accept": "application/geo+json"},
                       )
                       gd = json.loads(urllib.request.urlopen(g_req, timeout=8).read())
-                      vals = gd.get("properties", {}).get("snowfallAmount", {}).get("values", [])
+                      props = gd.get("properties", {})
+                      elev_m = (props.get("elevation") or {}).get("value")
+                      elev_ft = (elev_m * 3.28084) if elev_m is not None else None
+                      vals = (props.get("snowfallAmount") or {}).get("values", [])
                       snow_in = sum(v["value"] for v in vals[:56] if v.get("value") is not None) / 25.4
                       cache[key] = (elev_ft, snow_in)
                       time.sleep(0.15)
@@ -97,22 +99,99 @@ jobs:
                       cache[key] = (None, 0.0)
               elev_ft, snow_in = cache[key]
               if elev_ft is not None and elev_ft < 1000:
-                  rows.append((round(snow_in, 2), postal, name, state, round(elev_ft)))
+                  rows.append((round(snow_in, 2), postal, name, state, round(elev_ft), lat, lon))
 
-          rows.sort(reverse=True)
-          trs = "\n".join(
-              f"<tr><td>{s}</td><td>{z}</td><td>{n}, {st}</td><td>{e} ft</td></tr>"
-              for s, z, n, st, e in rows
-          ) or "<tr><td colspan='4'>No rows returned on this run.</td></tr>"
+          rows.sort(key=lambda r: r[0], reverse=True)
+          top = max([r[0] for r in rows] + [0.01])
+
+          trs = []
+          for i, (s, z, n, st, e, lat, lon) in enumerate(rows, 1):
+              link = html.escape(f"https://forecast.weather.gov/MapClick.php?lat={lat}&lon={lon}")
+              w = round(s / top * 100)
+              search = html.escape(f"{n} {st} {z}".lower())
+              trs.append(
+                  f'<tr data-s="{search}">'
+                  f'<td class="num rank">{i}</td>'
+                  f'<td class="num snow" data-v="{s}"><span class="bar" style="width:{w}%"></span><span class="val">{s:.1f}</span></td>'
+                  f'<td class="zip" data-v="{z}">{z}</td>'
+                  f'<td data-v="{html.escape(n.lower())}"><a href="{link}" target="_blank" rel="noopener">{html.escape(n)}</a> <span class="pill">{html.escape(st)}</span></td>'
+                  f'<td class="num" data-v="{e}">{e:,} ft</td>'
+                  f'</tr>'
+              )
+          body = "\n".join(trs) or '<tr data-s=""><td colspan="5">No rows returned on this run.</td></tr>'
+
           scope_label = state_filter or "All US States (sampled)"
-          html = f"""<!doctype html><meta charset="utf-8"><title>Low-Elevation Snow Ranker</title>
-          <style>body{{font-family:system-ui,sans-serif;max-width:820px;margin:2rem auto;padding:0 1rem}}table{{width:100%;border-collapse:collapse}}th,td{{border-bottom:1px solid #ddd;padding:.5rem;text-align:left}}</style>
-          <h1>ZIP Codes Under 1,000 ft Ranked by NWS Snow</h1>
-          <p>Scope: {scope_label}</p>
-          <table><thead><tr><th>Snow (in)</th><th>ZIP</th><th>Place</th><th>Elevation</th></tr></thead><tbody>{trs}</tbody></table>"""
+          updated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+          TEMPLATE = """<!doctype html>
+          <html lang="en"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Low-Elevation Snow Ranker</title>
+          <style>
+          :root{--bg:#f7f8fa;--card:#fff;--text:#14181f;--muted:#6b7280;--line:#e5e7eb;--accent:#3b82f6;--bar:#bfdbfe;--zebra:#f9fafb;--hover:#eff6ff;--pill:#e0e7ff;--pilltext:#3730a3}
+          @media (prefers-color-scheme: dark){:root{--bg:#0e1116;--card:#161b22;--text:#e6edf3;--muted:#8b949e;--line:#2a313c;--accent:#58a6ff;--bar:#1f3a5f;--zebra:#1a2029;--hover:#1c2a3d;--pill:#26324d;--pilltext:#b6c6ff}}
+          *{box-sizing:border-box}
+          body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:2rem 1rem}
+          .wrap{max-width:900px;margin:0 auto}
+          h1{font-size:1.9rem;margin:0 0 .25rem;letter-spacing:-.02em}
+          .sub{color:var(--muted);margin:0 0 1rem;font-size:.95rem}
+          .meta{display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;justify-content:space-between;margin-bottom:1rem}
+          .meta span{color:var(--muted);font-size:.85rem}
+          input#q{padding:.5rem .75rem;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text);min-width:220px;font-size:.95rem}
+          .scroll{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:12px;max-height:75vh;overflow-y:auto}
+          table{width:100%;border-collapse:collapse;min-width:560px}
+          th{position:sticky;top:0;background:var(--card);text-align:left;padding:.7rem .75rem;font-size:.8rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);border-bottom:1px solid var(--line);cursor:pointer;user-select:none;white-space:nowrap}
+          th.nosort{cursor:default}
+          td{padding:.6rem .75rem;border-bottom:1px solid var(--line)}
+          tbody tr:nth-child(even){background:var(--zebra)}
+          tbody tr:hover{background:var(--hover)}
+          .num{text-align:right;font-variant-numeric:tabular-nums}
+          th.num{text-align:right}
+          .rank{color:var(--muted);width:3rem}
+          .zip{color:var(--muted);font-variant-numeric:tabular-nums}
+          .snow{position:relative;min-width:120px}
+          .snow .bar{position:absolute;left:0;top:18%;bottom:18%;background:var(--bar);border-radius:0 4px 4px 0;opacity:.8}
+          .snow .val{position:relative;font-weight:600}
+          a{color:var(--accent);text-decoration:none}
+          a:hover{text-decoration:underline}
+          .pill{display:inline-block;margin-left:.35rem;padding:.05rem .45rem;border-radius:999px;background:var(--pill);color:var(--pilltext);font-size:.72rem;font-weight:600}
+          footer{color:var(--muted);font-size:.8rem;margin-top:1rem}
+          </style></head><body><div class="wrap">
+          <h1>Low-Elevation Snow Ranker</h1>
+          <p class="sub">ZIP codes under 1,000 ft, ranked by NWS forecast snowfall</p>
+          <div class="meta">
+          <input id="q" type="search" placeholder="Filter by place, state or ZIP">
+          <span>Scope: __SCOPE__ &middot; Last updated: __UPDATED__</span>
+          </div>
+          <div class="scroll"><table>
+          <thead><tr>
+          <th class="num nosort">#</th>
+          <th class="num" data-k="1" data-t="n">Snow (in)</th>
+          <th data-k="2" data-t="s">ZIP</th>
+          <th data-k="3" data-t="s">Place</th>
+          <th class="num" data-k="4" data-t="n">Elevation</th>
+          </tr></thead>
+          <tbody>
+          __ROWS__
+          </tbody></table></div>
+          <footer>Snowfall is the NWS gridded forecast total for the available forecast period. Elevation is the NWS grid cell elevation. Click a place for its full forecast.</footer>
+          </div>
+          <script>
+          const tb=document.querySelector('tbody');
+          const q=document.getElementById('q');
+          function renum(){let i=1;tb.querySelectorAll('tr').forEach(r=>{if(r.style.display!=='none'&&r.cells.length>1){r.cells[0].textContent=i++;}});}
+          q.addEventListener('input',()=>{const s=q.value.toLowerCase();tb.querySelectorAll('tr').forEach(r=>{r.style.display=(r.dataset.s||'').includes(s)?'':'none';});renum();});
+          document.querySelectorAll('th[data-k]').forEach(th=>{let asc=false;th.addEventListener('click',()=>{asc=!asc;const k=+th.dataset.k,t=th.dataset.t;const rs=[...tb.querySelectorAll('tr')];rs.sort((a,b)=>{let x=a.cells[k].dataset.v,y=b.cells[k].dataset.v;if(t==='n'){x=+x;y=+y;}return (x>y?1:x<y?-1:0)*(asc?1:-1);});rs.forEach(r=>tb.appendChild(r));renum();});});
+          </script></body></html>"""
+
+          page = (TEMPLATE
+                  .replace("__ROWS__", body)
+                  .replace("__SCOPE__", html.escape(scope_label))
+                  .replace("__UPDATED__", updated))
+
           os.makedirs("public", exist_ok=True)
           with open("public/index.html", "w", encoding="utf-8") as f:
-              f.write(html)
+              f.write(page)
           print(f"Wrote public/index.html with {len(rows)} rows ({scope_label})")
           EOF
       - name: Upload Pages artifact
