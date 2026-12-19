@@ -8,15 +8,24 @@ on:
         required: false
         default: "MA"
   schedule:
-    - cron: "0 12 * * *"
+    - cron: "17 */4 * * *"
 
 permissions:
-  contents: write
+  contents: read
   pages: write
   id-token: write
+  actions: read
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
 
 jobs:
   build-and-publish:
+    timeout-minutes: 5
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,48 +37,51 @@ jobs:
           STATE_FILTER: ${{ inputs.state }}
         run: |
           python - <<'EOF'
-          import csv, json, os, time, urllib.request, zipfile, io
+          import csv, io, json, os, time, urllib.request, zipfile
 
           ua = "(snow-ranker, user@example.com)"
-          state_filter = (os.environ.get("STATE_FILTER") or "").strip().upper()
-
-          # Download GeoNames US postal code table (lat/lon/admin1; elevation added below)
-          url = "https://download.geonames.org/export/zip/US.zip"
-          req = urllib.request.Request(url, headers={"User-Agent": ua})
-          raw = urllib.request.urlopen(req, timeout=30).read()
-          zf = zipfile.ZipFile(io.BytesIO(raw))
-          txt = zf.read("US.txt").decode("utf-8").splitlines()
-
-          places = []
-          for line in csv.reader(txt, delimiter="\t"):
-              if len(line) < 11:
-                  continue
-              postal, name, state, lat, lon, accuracy = line[1], line[2], line[4], line[9], line[10], line[11]
-              if state_filter and state != state_filter:
-                  continue
-              if not lat or not lon:
-                  continue
-              places.append((postal, name, state, float(lat), float(lon)))
-
-          # Deduplicate by rounded coordinate to respect NWS rate limits
+          state_filter = (os.environ.get("STATE_FILTER") or "").strip().upper() or "MA"
           rows = []
+
+          try:
+              url = "https://download.geonames.org/export/zip/US.zip"
+              req = urllib.request.Request(url, headers={"User-Agent": ua})
+              raw = urllib.request.urlopen(req, timeout=20).read()
+              zf = zipfile.ZipFile(io.BytesIO(raw))
+              txt = zf.read("US.txt").decode("utf-8").splitlines()
+              places = [
+                  (r[1], r[2], r[4], float(r[9]), float(r[10]))
+                  for r in csv.reader(txt, delimiter="\t")
+                  if len(r) >= 11 and r[4] == state_filter and r[9] and r[10]
+              ]
+          except Exception as e:
+              print("GeoNames error:", e)
+              places = []
+
           cache = {}
-          for postal, name, state, lat, lon in places[:300]:
+          for postal, name, state, lat, lon in places[:80]:
               key = f"{lat:.2f},{lon:.2f}"
               if key not in cache:
                   try:
-                      p_req = urllib.request.Request(f"https://api.weather.gov/points/{lat},{lon}", headers={"User-Agent": ua})
-                      pt = json.loads(urllib.request.urlopen(p_req, timeout=15).read())
+                      p_req = urllib.request.Request(
+                          f"https://api.weather.gov/points/{lat},{lon}",
+                          headers={"User-Agent": ua, "Accept": "application/geo+json"},
+                      )
+                      pt = json.loads(urllib.request.urlopen(p_req, timeout=8).read())
                       elev_m = pt["properties"].get("elevation", {}).get("value")
                       elev_ft = (elev_m * 3.28084) if elev_m is not None else 0.0
                       grid_url = pt["properties"]["forecastGridData"]
-                      g_req = urllib.request.Request(grid_url, headers={"User-Agent": ua})
-                      gd = json.loads(urllib.request.urlopen(g_req, timeout=15).read())
+                      g_req = urllib.request.Request(
+                          grid_url,
+                          headers={"User-Agent": ua, "Accept": "application/geo+json"},
+                      )
+                      gd = json.loads(urllib.request.urlopen(g_req, timeout=8).read())
                       vals = gd.get("properties", {}).get("snowfallAmount", {}).get("values", [])
                       snow_in = sum(v["value"] for v in vals[:56] if v.get("value") is not None) / 25.4
                       cache[key] = (elev_ft, snow_in)
-                      time.sleep(0.25)
-                  except Exception:
+                      time.sleep(0.15)
+                  except Exception as e:
+                      print(f"Skip {postal}: {e}")
                       cache[key] = (None, 0.0)
               elev_ft, snow_in = cache[key]
               if elev_ft is not None and elev_ft < 1000:
@@ -79,12 +91,15 @@ jobs:
           trs = "\n".join(
               f"<tr><td>{s}</td><td>{z}</td><td>{n}, {st}</td><td>{e} ft</td></tr>"
               for s, z, n, st, e in rows
-          )
+          ) or "<tr><td colspan='4'>No rows returned on this run.</td></tr>"
           html = f"""<!doctype html><meta charset="utf-8"><title>Low-Elevation Snow Ranker</title>
           <style>body{{font-family:system-ui,sans-serif;max-width:820px;margin:2rem auto;padding:0 1rem}}table{{width:100%;border-collapse:collapse}}th,td{{border-bottom:1px solid #ddd;padding:.5rem;text-align:left}}</style>
           <h1>ZIP Codes Under 1,000 ft Ranked by NWS Snow</h1>
           <table><thead><tr><th>Snow (in)</th><th>ZIP</th><th>Place</th><th>Elevation</th></tr></thead><tbody>{trs}</tbody></table>"""
-          open("index.html", "w").write(html)
+          os.makedirs("public", exist_ok=True)
+          with open("public/index.html", "w", encoding="utf-8") as f:
+              f.write(html)
+          print(f"Wrote public/index.html with {len(rows)} rows")
           EOF
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
