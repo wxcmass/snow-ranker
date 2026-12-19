@@ -33,8 +33,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: mamba-org/setup-micromamba@v2
+- uses: mamba-org/setup-micromamba@v2
         with:
+          environment-name: snow
           condarc: |
             channels:
               - conda-forge
