@@ -116,22 +116,31 @@ def lookup_elevation_ft(lat, lon, cache, headers):
 
 def strip_wmo_superheaders(raw_bytes):
     """
-    NDFD GRIB2 files from TGFTP wrap bulletins with WMO flag field separators
-    ('****nnnnnnnnnn****\n'). Strip them so standard GRIB2 readers can parse
-    every bulletin cleanly.
+    NDFD GRIB2 files from TGFTP wrap bulletins with WMO flag field separators.
+    Read each GRIB2 message's exact byte length from Section 0 (bytes 8..15)
+    instead of searching for '7777', which can appear inside binary payloads.
     """
+    import struct
+
     out = bytearray()
     pos = 0
     n = len(raw_bytes)
     while pos < n:
         idx = raw_bytes.find(b"GRIB", pos)
-        if idx == -1:
+        if idx == -1 or idx + 16 > n:
             break
-        end_idx = raw_bytes.find(b"7777", idx + 4)
-        if end_idx == -1:
-            break
-        out.extend(raw_bytes[idx:end_idx + 4])
-        pos = end_idx + 4
+        # Section 0: byte 7 must be edition 2; bytes 8..16 are total length (big-endian uint64)
+        edition = raw_bytes[idx + 7]
+        if edition != 2:
+            pos = idx + 4
+            continue
+        msg_len = struct.unpack(">Q", raw_bytes[idx + 8:idx + 16])[0]
+        end = idx + msg_len
+        if msg_len >= 16 and end <= n and raw_bytes[end - 4:end] == b"7777":
+            out.extend(raw_bytes[idx:end])
+            pos = end
+        else:
+            pos = idx + 4
     return bytes(out) if out else raw_bytes
 
 
