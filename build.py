@@ -146,7 +146,6 @@ def fetch_single_fallback(lat, lon, headers):
     Fallback single-point elevation lookup: USGS EPQS first, then NWS /points.
     Returns elev_ft (float) or None.
     """
-    # Primary fallback: USGS Elevation Point Query Service
     try:
         epqs_url = (
             "https://epqs.nationalmap.gov/v1/json"
@@ -159,7 +158,6 @@ def fetch_single_fallback(lat, lon, headers):
     except Exception:
         pass
 
-    # Secondary fallback: NWS /points -> forecastGridData
     pt = fetch_json(f"https://api.weather.gov/points/{lat},{lon}", headers, timeout=10, retries=1)
     grid_url = pt["properties"]["forecastGridData"]
     gd = fetch_json(grid_url, headers, timeout=10, retries=1)
@@ -471,7 +469,6 @@ def main():
         warnings.append(f"{skipped_elev} elevation lookup{'s' if skipped_elev != 1 else ''} failed and were skipped.")
 
     rows.sort(key=lambda r: r[0], reverse=True)
-    top = max([r[0] for r in rows] + [0.01])
 
     states_in_rows = sorted({r[3] for r in rows})
     state_options = '<option value="">All states</option>' + "".join(
@@ -481,16 +478,14 @@ def main():
     trs = []
     for i, (s, z, n, st, e, lat, lon) in enumerate(rows, 1):
         link = html.escape(f"https://forecast.weather.gov/MapClick.php?lat={lat}&lon={lon}")
-        w = round(s / top * 100)
-        ew = max(3, min(100, round(e / 1000 * 100)))
         search = html.escape(f"{n} {st} {z}".lower())
         trs.append(
             f'<tr data-s="{search}" data-st="{html.escape(st)}" data-e="{e}">'
             f'<td class="rank">{i}</td>'
-            f'<td class="num snow" data-v="{s}"><span class="bar" style="width:{w}%"></span><span class="val">{s:.1f}<small>in</small></span></td>'
-            f'<td class="zip" data-v="{z}">{z}</td>'
-            f'<td data-v="{html.escape(n.lower())}"><a class="place" href="{link}" target="_blank" rel="noopener">{html.escape(n)}</a><span class="pill">{html.escape(st)}</span></td>'
-            f'<td class="num elev" data-v="{e}"><span class="ev">{e:,} ft</span><span class="meter"><i style="width:{ew}%"></i></span></td>'
+            f'<td class="num" data-v="{s}">{s:.1f} in</td>'
+            f'<td data-v="{z}">{z}</td>'
+            f'<td data-v="{html.escape(n.lower())}"><a class="place" href="{link}" target="_blank" rel="noopener">{html.escape(n)}, {html.escape(st)}</a></td>'
+            f'<td class="num" data-v="{e}">{e:,} ft</td>'
             f'</tr>'
         )
 
@@ -502,25 +497,22 @@ def main():
 
     banner_html = ""
     if warnings:
-        banner_html = '<div class="notice" role="status">' + " ".join(warnings) + "</div>"
+        banner_html = '<div class="notice" role="status">WARNING: ' + " ".join(warnings) + "</div>"
 
-    scope_label = state_filter or "Contiguous US (all towns)"
+    scope_label = state_filter or "Contiguous US"
     updated = now_utc.strftime("%b %d, %Y %H:%M UTC")
     window_label = f"Next {FORECAST_HOURS} hrs"
 
     if rows:
         best = rows[0]
-        stats = [
-            (str(len(rows)), "Locations ranked"),
-            (f"{best[0]:.1f} in", "Top snowfall"),
-            (f"{html.escape(best[2])}, {html.escape(best[3])}", "Snowiest place"),
-            (str(len(states_in_rows)), "States covered"),
-        ]
+        stats_html = (
+            f"Locations: <b>{len(rows)}</b> | "
+            f"Top: <b>{best[0]:.1f} in</b> | "
+            f"Leader: <b>{html.escape(best[2])}, {html.escape(best[3])}</b> | "
+            f"States: <b>{len(states_in_rows)}</b>"
+        )
     else:
-        stats = [("0", "Locations ranked"), ("-", "Top snowfall"), ("-", "Snowiest place"), ("0", "States covered")]
-    stats_html = "".join(
-        f'<div class="stat"><div class="sv">{v}</div><div class="sl">{l}</div></div>' for v, l in stats
-    )
+        stats_html = "Locations: <b>0</b> | Top: <b>-</b> | Leader: <b>-</b> | States: <b>0</b>"
 
     page = (TEMPLATE
             .replace("__ROWS__", body)
@@ -543,87 +535,54 @@ TEMPLATE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Low-Elevation Snow Ranker</title>
 <style>
-:root{--bg:#f5f7fa;--card:#ffffff;--surface:#eef2f7;--text:#0f172a;--muted:#526074;--line:#d5dde8;--accent:#1d4ed8;--accent-hover:#1e40af;--bar:#bfdbfe;--zebra:#f8fafc;--hover:#eff6ff;--pill:#e2e8f0;--pilltext:#1e293b;--hero:#1e3a8a;--meter:#0284c7;--gold:#d97706;--silver:#64748b;--bronze:#b45309;--warn-bg:#fef3c7;--warn-border:#d97706;--warn-text:#78350f}
 *{box-sizing:border-box}
-body{font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);margin:0;line-height:1.45}
-.hero{background:var(--hero);color:#fff;padding:2.25rem 1rem 4.75rem;border-bottom:4px solid var(--accent)}
-.wrap{max-width:980px;margin:0 auto}
-.eyebrow{font-size:.75rem;text-transform:uppercase;letter-spacing:.12em;color:#bfdbfe;margin:0 0 .45rem;font-weight:600}
-h1{font-size:clamp(1.7rem,4vw,2.4rem);margin:0 0 .45rem;letter-spacing:-.025em;line-height:1.1}
-.sub{margin:0;color:#e2e8f0;max-width:600px}
-main{max-width:980px;margin:-2.75rem auto 0;padding:0 1rem 2.5rem}
-.notice{background:var(--warn-bg);color:var(--warn-text);border:1px solid var(--warn-border);border-left:4px solid var(--warn-border);border-radius:6px;padding:.65rem .9rem;margin-bottom:.9rem;font-size:.86rem}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.75rem;margin-bottom:.9rem}
-.stat{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.9rem 1rem}
-.sv{font-size:1.3rem;font-weight:700;letter-spacing:-.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.sl{font-size:.7rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-top:.15rem}
-.panel{background:var(--card);border:1px solid var(--line);border-radius:8px;overflow:hidden}
-.toolbar{display:flex;flex-wrap:wrap;gap:.65rem;align-items:center;justify-content:space-between;padding:.8rem 1rem;border-bottom:1px solid var(--line);background:var(--surface)}
-.controls{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;flex:1 1 320px}
-.search{position:relative;flex:1 1 200px;max-width:280px}
-.search svg{position:absolute;left:.65rem;top:50%;transform:translateY(-50%);width:15px;height:15px;color:var(--muted)}
-input#q,select#st{padding:.48rem .65rem;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--text);font-size:.88rem;outline:none}
-input#q{width:100%;padding-left:2rem}
-input#q:focus,select#st:focus{border-color:var(--accent)}
-.btn{padding:.48rem .75rem;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--text);font-size:.84rem;font-weight:600;cursor:pointer;white-space:nowrap}
-.btn:hover{background:var(--hover);border-color:var(--accent);color:var(--accent)}
-.btn.active{background:var(--accent);border-color:var(--accent);color:#fff}
-.meta{color:var(--muted);font-size:.78rem;text-align:right;line-height:1.4}
-.meta b{color:var(--text);font-weight:600}
-.subbar{display:flex;align-items:center;justify-content:space-between;padding:.45rem 1rem;border-bottom:1px solid var(--line);background:var(--card);font-size:.78rem;color:var(--muted)}
-.subbar b{color:var(--text)}
-.scroll{overflow:auto;max-height:70vh}
-table{width:100%;border-collapse:collapse;min-width:620px}
-th{position:sticky;top:0;z-index:2;background:var(--card);text-align:left;padding:.65rem .9rem;font-size:.72rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);border-bottom:2px solid var(--line);cursor:pointer;user-select:none;white-space:nowrap}
-th:hover{color:var(--text)}
+body{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;font-size:13px;line-height:1.45;background:#fff;color:#111;margin:0;padding:1.25rem}
+.wrap{max-width:860px;margin:0 auto}
+header{border-bottom:1px solid #111;padding-bottom:.65rem;margin-bottom:.75rem}
+h1{font-size:1.15rem;margin:0 0 .25rem;font-weight:700;letter-spacing:-.01em}
+.sub{margin:0;color:#444}
+.meta{margin:.35rem 0 0;color:#555;font-size:12px}
+.notice{border:1px solid #111;padding:.45rem .6rem;margin-bottom:.75rem;background:#f7f7f7}
+.stats{border-bottom:1px solid #ccc;padding-bottom:.55rem;margin-bottom:.75rem;color:#333}
+.stats b{color:#111}
+.toolbar{display:flex;flex-wrap:wrap;gap:.45rem;align-items:center;margin-bottom:.6rem}
+input#q,select#st,button.btn{font-family:inherit;font-size:12px;padding:.3rem .5rem;border:1px solid #999;background:#fff;color:#111;border-radius:0}
+input#q{flex:1 1 200px;max-width:260px}
+input#q:focus,select#st:focus,button.btn:focus{outline:1px solid #111;border-color:#111}
+button.btn{cursor:pointer}
+button.btn:hover{background:#efefef}
+button.btn.active{background:#111;color:#fff;border-color:#111}
+.subbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.5rem;margin-bottom:.4rem;color:#555;font-size:12px}
+.subbar b{color:#111}
+.scroll{overflow-x:auto;border-top:1px solid #111;border-bottom:1px solid #111}
+table{width:100%;border-collapse:collapse;min-width:520px}
+th{text-align:left;padding:.4rem .55rem;border-bottom:1px solid #111;background:#fff;font-weight:700;cursor:pointer;user-select:none;white-space:nowrap}
 th.nosort{cursor:default}
-th.nosort:hover{color:var(--muted)}
-th[data-k]:after{content:"";display:inline-block;margin-left:.35rem;border:4px solid transparent;opacity:0}
-th.asc:after{border-bottom-color:currentColor;border-top-width:0;opacity:1}
-th.desc:after{border-top-color:currentColor;border-bottom-width:0;opacity:1}
-td{padding:.6rem .9rem;border-bottom:1px solid var(--line)}
-tbody tr:nth-child(even){background:var(--zebra)}
-tbody tr:hover{background:var(--hover)}
+th.asc:after{content:" ^"}
+th.desc:after{content:" v"}
+td{padding:.32rem .55rem;border-bottom:1px solid #e2e2e2;vertical-align:top}
 tbody tr:last-child td{border-bottom:0}
-.num{text-align:right;font-variant-numeric:tabular-nums}
+tbody tr:hover{background:#f5f5f5}
+.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 th.num{text-align:right}
-.rank{width:3.4rem;color:var(--muted);font-weight:600;text-align:center}
-.rank.t1,.rank.t2,.rank.t3{color:#fff;font-weight:700}
-.rank.t1{background:var(--gold)}
-.rank.t2{background:var(--silver)}
-.rank.t3{background:var(--bronze)}
-.snow{position:relative;min-width:150px}
-.snow .bar{position:absolute;left:.5rem;top:22%;bottom:22%;background:var(--bar);border-radius:3px;max-width:calc(100% - 1rem);transition:width .2s ease}
-.snow .val{position:relative;font-weight:700;padding-right:.2rem}
-.snow small{font-weight:500;color:var(--muted);margin-left:.2rem;font-size:.72rem}
-.zip{color:var(--muted);font-variant-numeric:tabular-nums}
-a.place{color:var(--text);font-weight:600;text-decoration:none}
-a.place:hover{color:var(--accent);text-decoration:underline}
-.pill{display:inline-block;margin-left:.45rem;padding:.08rem .45rem;border-radius:4px;background:var(--pill);color:var(--pilltext);font-size:.7rem;font-weight:700;letter-spacing:.03em}
-.elev .ev{display:block}
-.meter{display:block;height:4px;border-radius:2px;background:var(--line);margin:.3rem 0 0 auto;width:80px;overflow:hidden}
-.meter i{display:block;height:100%;background:var(--meter)}
-.empty{text-align:center;color:var(--muted);padding:2.5rem 1rem}
-footer{color:var(--muted);font-size:.78rem;margin-top:1rem;text-align:center}
-@media (max-width:640px){.meta{text-align:left}.hero{padding-bottom:4.25rem}}
+.rank{width:3.2rem;text-align:right;color:#555;font-variant-numeric:tabular-nums}
+a.place{color:#111;text-decoration:underline}
+a.place:hover{background:#111;color:#fff;text-decoration:none}
+.empty{text-align:center;color:#555;padding:1.5rem .5rem}
+footer{margin-top:.75rem;color:#555;font-size:11px}
 </style></head><body>
-<header class="hero"><div class="wrap">
-<p class="eyebrow">NWS NDFD GRIB2 &middot; contiguous US &middot; __WINDOW__</p>
+<div class="wrap">
+<header>
 <h1>Low-Elevation Snow Ranker</h1>
-<p class="sub">Contiguous US ZIP codes under 1,000 ft with at least 0.5 in of forecast snow over the next 72 hours, ranked from bulk NOAA NDFD 2.5 km gridded snowfall.</p>
-</div></header>
-<main>
+<p class="sub">US ZIP codes under 1,000 ft with &gt;= 0.5 in forecast snow (NOAA NDFD 2.5 km).</p>
+<p class="meta">Scope: __SCOPE__ | Window: __WINDOW__ | Updated: __UPDATED__</p>
+</header>
 __BANNER__
-<section class="stats">__STATS__</section>
-<section class="panel">
+<div class="stats">__STATS__</div>
 <div class="toolbar">
-<div class="controls">
-<label class="search"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="9" r="6"/><path d="M14 14l4 4"/></svg>
-<input id="q" type="search" placeholder="Filter by place, state or ZIP"></label>
+<input id="q" type="search" placeholder="Filter place, state, ZIP...">
 <select id="st" aria-label="Filter by state">__STATE_OPTIONS__</select>
 <button id="under500" type="button" class="btn" aria-pressed="false">Under 500 ft</button>
-</div>
-<div class="meta">Scope: <b>__SCOPE__</b><br>Window: <b>__WINDOW__</b> &middot; Updated: <b>__UPDATED__</b></div>
 </div>
 <div class="subbar">
 <span id="count">Showing <b>__TOTAL__</b> of <b>__TOTAL__</b> locations</span>
@@ -631,18 +590,17 @@ __BANNER__
 </div>
 <div class="scroll"><table>
 <thead><tr>
-<th class="nosort" style="text-align:center">#</th>
-<th class="num desc" data-k="1" data-t="n">Snow (72h)</th>
+<th class="nosort" style="text-align:right">#</th>
+<th class="num desc" data-k="1" data-t="n">Snow</th>
 <th data-k="2" data-t="s">ZIP</th>
 <th data-k="3" data-t="s">Place</th>
-<th class="num" data-k="4" data-t="n">Elevation</th>
+<th class="num" data-k="4" data-t="n">Elev</th>
 </tr></thead>
 <tbody>
 __ROWS__
 </tbody></table></div>
-</section>
-<footer>Snowfall is summed from NOAA NDFD 2.5 km CONUS GRIB2 forecasts for the next 72 hours. Elevation is cached locally per town. Click a place for its full forecast.</footer>
-</main>
+<footer>Source: NOAA NDFD 2.5 km CONUS GRIB2. Elevation cached locally per town. Click a place for the NWS forecast.</footer>
+</div>
 <script>
 const tb=document.querySelector('tbody');
 const q=document.getElementById('q');
@@ -650,7 +608,6 @@ const st=document.getElementById('st');
 const u500=document.getElementById('under500');
 const countEl=document.getElementById('count');
 const csvBtn=document.getElementById('csv');
-let medals=true;
 let onlyUnder500=false;
 
 function dataRows(){return [...tb.querySelectorAll('tr')].filter(r=>r.cells.length>1);}
@@ -659,9 +616,7 @@ function renum(){
   let i=1;
   dataRows().forEach(r=>{
     if(r.style.display!=='none'){
-      const c=r.cells[0];
-      c.textContent=i;
-      c.className='rank'+(medals&&i<=3?' t'+i:'');
+      r.cells[0].textContent=i;
       i++;
     }
   });
@@ -706,7 +661,6 @@ ths.forEach(th=>{
     rs.forEach(r=>tb.appendChild(r));
     ths.forEach(h=>h.classList.remove('asc','desc'));
     th.classList.add(asc?'asc':'desc');
-    medals=(k===1&&!asc);
     renum();
   });
 });
@@ -719,7 +673,7 @@ csvBtn.addEventListener('click',()=>{
     const snow=r.cells[1].dataset.v;
     const zip=r.cells[2].textContent.trim();
     const a=r.cells[3].querySelector('a.place');
-    const place=a?a.textContent.trim():'';
+    const place=a?a.textContent.replace(/,\s*[A-Z]{2}$/,'').trim():'';
     const state=r.dataset.st||'';
     const elev=r.dataset.e||'';
     const url=a?a.href:'';
@@ -741,3 +695,4 @@ renum();
 
 if __name__ == "__main__":
     main()
+```[cite: 1]
