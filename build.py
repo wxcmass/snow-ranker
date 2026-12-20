@@ -295,27 +295,55 @@ if snow_grid is not None and lats is not None and lons is not None:
             snowy_candidates.append((snow_in, postal, name, state, lat, lon))
     print(f"Found {len(snowy_candidates)} towns with >= {MIN_SNOW_IN} in forecast snow (before elevation filter).")
 
-# 4. Check elevation ONLY for snowy towns using persistent local cache
+# 4. Check elevation ONLY for snowy towns using persistent local cache (parallel)
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 elev_cache = load_elev_cache(ELEV_CACHE_PATH)
 cache_dirty = False
-for snow_in, postal, name, state, lat, lon in snowy_candidates:
+to_lookup = []
+for item in snowy_candidates:
+    snow_in, postal, name, state, lat, lon = item
     key = f"{lat:.4f},{lon:.4f}"
-    was_cached = key in elev_cache
-    try:
-        elev_ft = lookup_elevation_ft(lat, lon, elev_cache, api_headers)
-        if not was_cached and key in elev_cache:
-            cache_dirty = True
-            time.sleep(0.05)
-    except Exception as e:
-        print(f"Elev skip {postal} ({state}): {e}")
-        skipped_elev += 1
-        continue
-    if elev_ft is not None and elev_ft < MAX_ELEV_FT and round(elev_ft) < MAX_ELEV_FT:
-        rows.append((round(snow_in, 2), postal, name, state, round(elev_ft), lat, lon))
+    if key in elev_cache:
+        elev_ft = elev_cache[key]
+        if elev_ft is not None and elev_ft < MAX_ELEV_FT and round(elev_ft) < MAX_ELEV_FT:
+            rows.append((round(snow_in, 2), postal, name, state, round(elev_ft), lat, lon))
+    else:
+        to_lookup.append(item)
 
-if cache_dirty:
-    save_elev_cache(ELEV_CACHE_PATH, elev_cache)
-    print(f"Updated {ELEV_CACHE_PATH} ({len(elev_cache)} cached town elevations).")
+print(f"Elevation cache hits: {len(snowy_candidates) - len(to_lookup)}; fetching {len(to_lookup)} new towns...")
+
+def _fetch_one(item):
+    snow_in, postal, name, state, lat, lon = item
+    elev_ft = lookup_elevation_ft(lat, lon, {}, api_headers)
+    return item, elev_ft
+
+done = 0
+try:
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        futures = [pool.submit(_fetch_one, item) for item in to_lookup]
+        for fut in as_completed(futures):
+            done += 1
+            try:
+                item, elev_ft = fut.result()
+                snow_in, postal, name, state, lat, lon = item
+                if elev_ft is not None:
+                    elev_cache[f"{lat:.4f},{lon:.4f}"] = round(elev_ft, 1)
+                    cache_dirty = True
+                    if elev_ft < MAX_ELEV_FT and round(elev_ft) < MAX_ELEV_FT:
+                        rows.append((round(snow_in, 2), postal, name, state, round(elev_ft), lat, lon))
+            except Exception as e:
+                print(f"Elev skip: {e}")
+                skipped_elev += 1
+            if done % 200 == 0 or done == len(to_lookup):
+                print(f"Elevation progress: {done}/{len(to_lookup)}")
+                if cache_dirty:
+                    save_elev_cache(ELEV_CACHE_PATH, elev_cache)
+                    cache_dirty = False
+finally:
+    if cache_dirty:
+        save_elev_cache(ELEV_CACHE_PATH, elev_cache)
+        print(f"Saved {ELEV_CACHE_PATH} ({len(elev_cache)} cached town elevations).")
 
 if skipped_elev:
     warnings.append(f"{skipped_elev} elevation lookup{'s' if skipped_elev != 1 else ''} failed and were skipped.")
