@@ -725,7 +725,7 @@ csvBtn.addEventListener('click',()=>{
     const url=a?a.href:'';
     lines.push([rank,snow,zip,esc(place),state,elev,esc(url)].join(','));
   });
-  const blob=new Blob([lines.join('\n')],{type:'text/csv;charset=utf-8;'});
+  const blob=new Blob([lines.join('\\n')],{type:'text/csv;charset=utf-8;'});
   const link=document.createElement('a');
   link.href=URL.createObjectURL(blob);
   link.download='low-elevation-snow-rankings.csv';
