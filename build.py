@@ -707,10 +707,13 @@ def main():
     else:
         stats_html = "Locations: <b>0</b> | Top: <b>-</b> | Leader: <b>-</b> | States: <b>0</b>"
 
-    under500 = (
-        '<button id="under500" type="button" class="btn" aria-pressed="false">Under 500 ft</button>'
-        if MAX_ELEV_FT > 500 else ""
+    elev_thresholds = [t for t in (1500, 1000, 500) if t <= MAX_ELEV_FT]
+    elev_buttons = "".join(
+        f'<button type="button" class="btn elev-btn{" active" if i == 0 else ""}" '
+        f'data-max="{t}" aria-pressed="{"true" if i == 0 else "false"}">Under {t:,} ft</button>'
+        for i, t in enumerate(elev_thresholds)
     )
+    elev_toggles = f'<div class="elev-group" role="group" aria-label="Max elevation">{elev_buttons}</div>' if elev_buttons else ""
 
     page = render_page(TEMPLATE, {
         "ROWS": body,
@@ -724,7 +727,7 @@ def main():
         "META_EXTRA": html.escape(meta_extra),
         "MAXELEV": f"{MAX_ELEV_FT:,}",
         "MINSNOW": f"{MIN_SNOW_IN:g}",
-        "UNDER500": under500,
+        "ELEV_TOGGLES": elev_toggles,
     })
 
     os.makedirs("public", exist_ok=True)
@@ -748,6 +751,7 @@ TEMPLATE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Low-Elevation Snow Ranker</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23111'/%3E%3Cg stroke='%23fff' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M16 5v22M6.47 10.5l19.06 11M25.53 10.5l-19.06 11'/%3E%3Cpath d='M13.5 8l2.5 2.5L18.5 8M13.5 24l2.5-2.5 2.5 2.5M7.5 14l3-.5-1-2.8M24.5 18l-3 .5 1 2.8M22.5 10.7l-1 2.8 3 .5M9.5 21.3l1-2.8-3-.5'/%3E%3C/g%3E%3C/svg%3E">
 <style>
 *{box-sizing:border-box}
 body{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;font-size:13px;line-height:1.45;background:#fff;color:#111;margin:0;padding:1.25rem}
@@ -760,12 +764,14 @@ h1{font-size:1.15rem;margin:0 0 .25rem;font-weight:700;letter-spacing:-.01em}
 .stats{border-bottom:1px solid #ccc;padding-bottom:.55rem;margin-bottom:.75rem;color:#333}
 .stats b{color:#111}
 .toolbar{display:flex;flex-wrap:wrap;gap:.45rem;align-items:center;margin-bottom:.6rem}
+.elev-group{display:inline-flex;flex-wrap:wrap}
+.elev-group .btn+.btn{margin-left:-1px}
 input#q,select#st,button.btn{font-family:inherit;font-size:12px;padding:.3rem .5rem;border:1px solid #999;background:#fff;color:#111;border-radius:0}
 input#q{flex:1 1 200px;max-width:260px}
-input#q:focus,select#st:focus,button.btn:focus{outline:1px solid #111;border-color:#111}
+input#q:focus,select#st:focus,button.btn:focus{outline:1px solid #111;border-color:#111;position:relative;z-index:1}
 button.btn{cursor:pointer}
 button.btn:hover{background:#efefef}
-button.btn.active{background:#111;color:#fff;border-color:#111}
+button.btn.active{background:#111;color:#fff;border-color:#111;position:relative;z-index:1}
 .subbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.5rem;margin-bottom:.4rem;color:#555;font-size:12px}
 .subbar b{color:#111}
 .scroll{overflow-x:auto;border-top:1px solid #111;border-bottom:1px solid #111}
@@ -797,7 +803,7 @@ __BANNER__
 <div class="toolbar">
 <input id="q" type="search" placeholder="Filter place, state, ZIP..." aria-label="Filter places">
 <select id="st" aria-label="Filter by state">__STATE_OPTIONS__</select>
-__UNDER500__
+__ELEV_TOGGLES__
 </div>
 <div class="subbar">
 <span id="count">Showing <b>__TOTAL__</b> of <b>__TOTAL__</b> locations</span>
@@ -820,12 +826,13 @@ __ROWS__
 const tb=document.querySelector('tbody');
 const q=document.getElementById('q');
 const st=document.getElementById('st');
-const u500=document.getElementById('under500');
+const elevBtns=[...document.querySelectorAll('.elev-btn')];
 const countEl=document.getElementById('count');
 const csvBtn=document.getElementById('csv');
 const allRows=[...tb.querySelectorAll('tr[data-st]')];
 const ths=[...document.querySelectorAll('th[data-k]')];
-let onlyUnder500=false;
+const activeElev=elevBtns.find(b=>b.classList.contains('active'));
+let maxElev=activeElev?+activeElev.dataset.max:Infinity;
 let sortK=1,sortAsc=false;
 
 function renum(){
@@ -842,7 +849,7 @@ function applyFilters(){
   for(const r of allRows){
     const ok=(!s||(r.dataset.s||'').includes(s))
       &&(!stateVal||r.dataset.st===stateVal)
-      &&(!onlyUnder500||(+r.dataset.e<500));
+      &&(+r.dataset.e<maxElev);
     r.style.display=ok?'':'none';
   }
   renum();
@@ -850,14 +857,17 @@ function applyFilters(){
 
 q.addEventListener('input',applyFilters);
 st.addEventListener('change',applyFilters);
-if(u500){
-  u500.addEventListener('click',()=>{
-    onlyUnder500=!onlyUnder500;
-    u500.classList.toggle('active',onlyUnder500);
-    u500.setAttribute('aria-pressed',String(onlyUnder500));
+elevBtns.forEach(btn=>{
+  btn.addEventListener('click',()=>{
+    maxElev=+btn.dataset.max;
+    elevBtns.forEach(b=>{
+      const on=(b===btn);
+      b.classList.toggle('active',on);
+      b.setAttribute('aria-pressed',String(on));
+    });
     applyFilters();
   });
-}
+});
 
 function sortBy(th){
   const k=+th.dataset.k,t=th.dataset.t;
