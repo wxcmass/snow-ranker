@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   build-and-publish:
-    timeout-minutes: 15
+    timeout-minutes: 30
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -55,8 +55,9 @@ jobs:
       - name: Build snow leaderboard
         shell: bash -el {0}
         env:
+          PYTHONUNBUFFERED: "1"
           STATE_FILTER: ${{ inputs.state }}
-          NWS_USER_AGENT: "LowElevationSnowRanker/2.0 (https://github.com/wxcmass/YOUR-REPO-NAME; YOUR-EMAIL@example.com)"
+          NWS_USER_AGENT: "LowElevationSnowRanker/2.0 (https://github.com/wxcmass/snow-ranker; ryan104@pm.me)"
         run: python build.py
 
       - name: Upload Pages artifact
