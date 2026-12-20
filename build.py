@@ -673,7 +673,7 @@ csvBtn.addEventListener('click',()=>{
     const snow=r.cells[1].dataset.v;
     const zip=r.cells[2].textContent.trim();
     const a=r.cells[3].querySelector('a.place');
-    const place=a?a.textContent.replace(/,\s*[A-Z]{2}$/,'').trim():'';
+    const place=a?a.textContent.replace(/,\\s*[A-Z]{2}$/,'').trim():'';
     const state=r.dataset.st||'';
     const elev=r.dataset.e||'';
     const url=a?a.href:'';
@@ -695,4 +695,3 @@ renum();
 
 if __name__ == "__main__":
     main()
-```[cite: 1]
