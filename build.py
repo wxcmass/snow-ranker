@@ -1,19 +1,40 @@
-import csv, html, io, json, os, re, tempfile, time, urllib.error, urllib.request, zipfile
+import csv
+import html
+import io
+import json
+import os
+import struct
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
 import grib2io
 import numpy as np
 
-ua = (os.environ.get("NWS_USER_AGENT") or "").strip() or "LowElevationSnowRanker/2.0 (https://github.com/example/snow-ranker; contact@example.com)"
+ua = (os.environ.get("NWS_USER_AGENT") or "").strip() or (
+    "LowElevationSnowRanker/3.0 (https://github.com/example/snow-ranker; contact@example.com)"
+)
 state_filter = (os.environ.get("STATE_FILTER") or "").strip().upper()
 NDFD_SNOW_URL = (os.environ.get("NDFD_SNOW_URL") or "").strip() or (
     "https://tgftp.nws.noaa.gov/SL.us008001/ST.opnl/DF.gr2/DC.ndfd/AR.conus/VP.001-003/ds.snow.bin"
 )
 ELEV_CACHE_PATH = os.environ.get("ELEV_CACHE_PATH", "elevation_cache.json")
+ELEV_BATCH_SIZE = max(1, min(100, int(os.environ.get("ELEV_BATCH_SIZE", "100"))))
+ELEV_WORKERS = max(1, min(10, int(os.environ.get("ELEV_WORKERS", "6"))))
+ELEV_TIMEOUT = float(os.environ.get("ELEV_TIMEOUT", "15"))
+
 MIN_SNOW_IN = 0.5
 MAX_ELEV_FT = 1000
 FORECAST_HOURS = 72
 RETRY_STATUSES = {429, 500, 502, 503, 504}
+METERS_TO_FEET = 3.280839895
+
 rows = []
 warnings = []
 skipped_elev = 0
@@ -32,8 +53,8 @@ if state_filter and state_filter not in CONUS:
     warnings.append(msg)
 
 
-def fetch_bytes(url, headers, timeout=60, retries=2):
-    """Fetch binary data with simple retry/backoff."""
+def fetch_bytes(url, headers, timeout=60, retries=3):
+    """Fetch binary data with exponential backoff retry."""
     last_err = None
     for attempt in range(retries + 1):
         try:
@@ -43,20 +64,25 @@ def fetch_bytes(url, headers, timeout=60, retries=2):
         except urllib.error.HTTPError as e:
             last_err = e
             if e.code in RETRY_STATUSES and attempt < retries:
-                time.sleep(1.0 * (2 ** attempt))
+                retry_after = e.headers.get("Retry-After") if e.headers else None
+                if retry_after and retry_after.isdigit():
+                    delay = min(30.0, float(retry_after))
+                else:
+                    delay = min(20.0, 1.0 * (2 ** attempt))
+                time.sleep(delay)
                 continue
             raise
         except (urllib.error.URLError, TimeoutError) as e:
             last_err = e
             if attempt < retries:
-                time.sleep(1.0 * (2 ** attempt))
+                time.sleep(min(20.0, 1.0 * (2 ** attempt)))
                 continue
             raise
     raise last_err
 
 
-def fetch_json(url, headers, timeout=8, retries=2):
-    """Fetch JSON with simple retry/backoff."""
+def fetch_json(url, headers, timeout=ELEV_TIMEOUT, retries=2):
+    """Fetch JSON with retry/backoff."""
     raw = fetch_bytes(url, headers=headers, timeout=timeout, retries=retries)
     return json.loads(raw)
 
@@ -75,6 +101,9 @@ def load_elev_cache(path):
 
 def save_elev_cache(path, cache):
     try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         tmp_path = f"{path}.tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(cache, f, indent=0, sort_keys=True)
@@ -83,45 +112,73 @@ def save_elev_cache(path, cache):
         print(f"Warning: could not save {path}: {e}")
 
 
-def lookup_elevation_ft(lat, lon, cache, headers):
-    """Return cached elevation (ft) or fetch from USGS EPQS (with NWS fallback)."""
-    key = f"{lat:.4f},{lon:.4f}"
-    if key in cache:
-        return cache[key]
-    elev_ft = None
-    # Primary: USGS Elevation Point Query Service (free, no key)
+def fetch_open_meteo_batch(items, headers, timeout=ELEV_TIMEOUT):
+    """
+    Query Open-Meteo Elevation API for up to 100 coordinates in a single HTTP call.
+    Returns dict mapping cache_key -> elev_ft (or None if missing).
+    """
+    lats_param = ",".join(f"{item[4]:.4f}" for item in items)
+    lons_param = ",".join(f"{item[5]:.4f}" for item in items)
+    url = f"https://api.open-meteo.com/v1/elevation?latitude={lats_param}&longitude={lons_param}"
+    data = fetch_json(url, headers=headers, timeout=timeout, retries=2)
+    elevs = data.get("elevation")
+    if not isinstance(elevs, list) or len(elevs) != len(items):
+        raise ValueError(
+            f"Unexpected Open-Meteo response length: got {len(elevs) if isinstance(elevs, list) else type(elevs)}, expected {len(items)}"
+        )
+    out = {}
+    for item, val in zip(items, elevs):
+        key = f"{item[4]:.4f},{item[5]:.4f}"
+        if val is not None:
+            try:
+                fval = float(val)
+                if np.isfinite(fval) and fval > -500:
+                    out[key] = round(fval * METERS_TO_FEET, 1)
+                    continue
+            except (TypeError, ValueError):
+                pass
+        out[key] = None
+    return out
+
+
+def fetch_single_fallback(lat, lon, headers):
+    """
+    Fallback single-point elevation lookup: USGS EPQS first, then NWS /points.
+    Returns elev_ft (float) or None.
+    """
+    # Primary fallback: USGS Elevation Point Query Service
     try:
         epqs_url = (
-            f"https://epqs.nationalmap.gov/v1/json"
+            "https://epqs.nationalmap.gov/v1/json"
             f"?x={lon}&y={lat}&units=Feet&wkid=4326&includeDate=false"
         )
-        data = fetch_json(epqs_url, headers={"User-Agent": ua}, timeout=8, retries=1)
+        data = fetch_json(epqs_url, headers={"User-Agent": ua}, timeout=10, retries=1)
         val = data.get("value")
         if val is not None and float(val) > -1000:
-            elev_ft = float(val)
+            return round(float(val), 1)
     except Exception:
         pass
-    # Fallback: NWS /points -> forecastGridData elevation
-    if elev_ft is None:
-        pt = fetch_json(f"https://api.weather.gov/points/{lat},{lon}", headers, timeout=8, retries=1)
-        grid_url = pt["properties"]["forecastGridData"]
-        gd = fetch_json(grid_url, headers, timeout=8, retries=1)
-        elev_m = ((gd.get("properties") or {}).get("elevation") or {}).get("value")
-        if elev_m is not None:
-            elev_ft = elev_m * 3.28084
-    if elev_ft is not None:
-        cache[key] = round(elev_ft, 1)
-    return elev_ft
+
+    # Secondary fallback: NWS /points -> forecastGridData
+    pt = fetch_json(f"https://api.weather.gov/points/{lat},{lon}", headers, timeout=10, retries=1)
+    grid_url = pt["properties"]["forecastGridData"]
+    gd = fetch_json(grid_url, headers, timeout=10, retries=1)
+    elev_m = ((gd.get("properties") or {}).get("elevation") or {}).get("value")
+    if elev_m is not None:
+        return round(float(elev_m) * METERS_TO_FEET, 1)
+    return None
+
+
+def chunked(seq, size):
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
 
 
 def strip_wmo_superheaders(raw_bytes):
     """
     NDFD GRIB2 files from TGFTP wrap bulletins with WMO flag field separators.
-    Read each GRIB2 message's exact byte length from Section 0 (bytes 8..15)
-    instead of searching for '7777', which can appear inside binary payloads.
+    Read each GRIB2 message's exact byte length from Section 0 (bytes 8..15).
     """
-    import struct
-
     out = bytearray()
     pos = 0
     n = len(raw_bytes)
@@ -129,7 +186,6 @@ def strip_wmo_superheaders(raw_bytes):
         idx = raw_bytes.find(b"GRIB", pos)
         if idx == -1 or idx + 16 > n:
             break
-        # Section 0: byte 7 must be edition 2; bytes 8..16 are total length (big-endian uint64)
         edition = raw_bytes[idx + 7]
         if edition != 2:
             pos = idx + 4
@@ -155,7 +211,6 @@ def load_ndfd_snow_grid(grib_path, window_start, window_end):
     with grib2io.open(grib_path) as g:
         for msg in g:
             data = np.asarray(msg.data, dtype=np.float64)
-            # Replace missing / masked values with 0
             if np.ma.isMaskedArray(msg.data):
                 data = np.where(msg.data.mask, 0.0, data)
             data = np.where(np.isfinite(data) & (data >= 0), data, 0.0)
@@ -164,18 +219,15 @@ def load_ndfd_snow_grid(grib_path, window_start, window_end):
                 lats, lons = msg.latlons()
                 lats = np.asarray(lats, dtype=np.float64)
                 lons = np.asarray(lons, dtype=np.float64)
-                # Normalize longitudes to [-180, 180] to match GeoNames
                 lons = np.where(lons > 180.0, lons - 360.0, lons)
                 total_in = np.zeros_like(data, dtype=np.float64)
 
-            # Determine valid time overlap with [window_start, window_end]
             frac = 1.0
             try:
                 end_dt = getattr(msg, "validDate", None)
                 if end_dt is not None:
                     if end_dt.tzinfo is None:
                         end_dt = end_dt.replace(tzinfo=timezone.utc)
-                    # NDFD snowfallAmount is typically a 6-hour accumulation ending at validDate
                     dur_hrs = float(getattr(msg, "duration", 6) or 6)
                     start_dt = end_dt - timedelta(hours=dur_hrs)
                     if end_dt <= window_start or start_dt >= window_end:
@@ -186,7 +238,6 @@ def load_ndfd_snow_grid(grib_path, window_start, window_end):
             except Exception:
                 frac = 1.0
 
-            # NDFD snowfallAmount units are meters (m) -> inches (* 39.3701)
             units = (getattr(msg, "units", "") or "").strip().lower()
             if units in ("m", "meter", "meters"):
                 conv = 39.3700787
@@ -242,163 +293,250 @@ def nearest_snow(lat, lon, lats, lons, snow_grid, buckets, step):
     return best_val
 
 
-now_utc = datetime.now(timezone.utc)
-window_end = now_utc + timedelta(hours=FORECAST_HOURS)
-api_headers = {"User-Agent": ua, "Accept": "application/geo+json"}
+def main():
+    global rows, warnings, skipped_elev, geonames_failed, ndfd_failed
 
-# 1. Download GeoNames US ZIP/town list (1 request)
-try:
-    url = "https://download.geonames.org/export/zip/US.zip"
-    raw_zip = fetch_bytes(url, headers={"User-Agent": ua}, timeout=20, retries=2)
-    zf = zipfile.ZipFile(io.BytesIO(raw_zip))
-    txt = zf.read("US.txt").decode("utf-8").splitlines()
-    places = [
-        (r[1], r[2], r[4], float(r[9]), float(r[10]))
-        for r in csv.reader(txt, delimiter="\t")
-        if len(r) >= 11 and r[9] and r[10] and r[4] in CONUS
-        and (not state_filter or r[4] == state_filter)
-    ]
-    print(f"Loaded {len(places)} CONUS ZIP/town records from GeoNames.")
-except Exception as e:
-    print("GeoNames error:", e)
-    warnings.append(f"Could not load GeoNames ZIP dataset ({html.escape(str(e))}).")
-    geonames_failed = True
-    places = []
+    now_utc = datetime.now(timezone.utc)
+    window_end = now_utc + timedelta(hours=FORECAST_HOURS)
+    api_headers = {"User-Agent": ua, "Accept": "application/geo+json"}
 
-# 2. Download bulk NDFD CONUS snowfall GRIB2 (1 request, no API rate limit)
-lats = lons = snow_grid = None
-if places:
+    # 1. Download GeoNames US ZIP/town list (1 request)
     try:
-        print(f"Downloading NDFD GRIB2: {NDFD_SNOW_URL}")
-        raw_grib = fetch_bytes(NDFD_SNOW_URL, headers={"User-Agent": ua}, timeout=90, retries=2)
-        clean_grib = strip_wmo_superheaders(raw_grib)
-        with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
-            tf.write(clean_grib)
-            tmp_grib_path = tf.name
-        try:
-            lats, lons, snow_grid = load_ndfd_snow_grid(tmp_grib_path, now_utc, window_end)
-        finally:
-            if os.path.exists(tmp_grib_path):
-                os.remove(tmp_grib_path)
+        url = "https://download.geonames.org/export/zip/US.zip"
+        raw_zip = fetch_bytes(url, headers={"User-Agent": ua}, timeout=20, retries=2)
+        zf = zipfile.ZipFile(io.BytesIO(raw_zip))
+        txt = zf.read("US.txt").decode("utf-8").splitlines()
+        places = [
+            (r[1], r[2], r[4], float(r[9]), float(r[10]))
+            for r in csv.reader(txt, delimiter="\t")
+            if len(r) >= 11 and r[9] and r[10] and r[4] in CONUS
+            and (not state_filter or r[4] == state_filter)
+        ]
+        print(f"Loaded {len(places)} CONUS ZIP/town records from GeoNames.")
     except Exception as e:
-        print("NDFD GRIB2 error:", e)
-        warnings.append(f"Could not load NDFD GRIB2 snowfall dataset ({html.escape(str(e))}).")
-        ndfd_failed = True
+        print("GeoNames error:", e)
+        warnings.append(f"Could not load GeoNames ZIP dataset ({html.escape(str(e))}).")
+        geonames_failed = True
+        places = []
 
-# 3. Map every town locally against the GRIB2 grid, filter to >= MIN_SNOW_IN first
-snowy_candidates = []
-if snow_grid is not None and lats is not None and lons is not None:
-    buckets, step = build_grid_bucket_index(lats, lons, step=0.25)
-    for postal, name, state, lat, lon in places:
-        snow_in = nearest_snow(lat, lon, lats, lons, snow_grid, buckets, step)
-        if snow_in >= MIN_SNOW_IN:
-            snowy_candidates.append((snow_in, postal, name, state, lat, lon))
-    print(f"Found {len(snowy_candidates)} towns with >= {MIN_SNOW_IN} in forecast snow (before elevation filter).")
-
-# 4. Check elevation ONLY for snowy towns using persistent local cache (parallel)
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
-elev_cache = load_elev_cache(ELEV_CACHE_PATH)
-cache_dirty = False
-to_lookup = []
-for item in snowy_candidates:
-    snow_in, postal, name, state, lat, lon = item
-    key = f"{lat:.4f},{lon:.4f}"
-    if key in elev_cache:
-        elev_ft = elev_cache[key]
-        if elev_ft is not None and elev_ft < MAX_ELEV_FT and round(elev_ft) < MAX_ELEV_FT:
-            rows.append((round(snow_in, 2), postal, name, state, round(elev_ft), lat, lon))
-    else:
-        to_lookup.append(item)
-
-print(f"Elevation cache hits: {len(snowy_candidates) - len(to_lookup)}; fetching {len(to_lookup)} new towns...")
-
-def _fetch_one(item):
-    snow_in, postal, name, state, lat, lon = item
-    elev_ft = lookup_elevation_ft(lat, lon, {}, api_headers)
-    return item, elev_ft
-
-done = 0
-try:
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        futures = [pool.submit(_fetch_one, item) for item in to_lookup]
-        for fut in as_completed(futures):
-            done += 1
+    # 2. Download bulk NDFD CONUS snowfall GRIB2 (1 request, no API rate limit)
+    lats = lons = snow_grid = None
+    if places:
+        try:
+            print(f"Downloading NDFD GRIB2: {NDFD_SNOW_URL}")
+            raw_grib = fetch_bytes(NDFD_SNOW_URL, headers={"User-Agent": ua}, timeout=90, retries=2)
+            clean_grib = strip_wmo_superheaders(raw_grib)
+            with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
+                tf.write(clean_grib)
+                tmp_grib_path = tf.name
             try:
-                item, elev_ft = fut.result()
-                snow_in, postal, name, state, lat, lon = item
-                if elev_ft is not None:
-                    elev_cache[f"{lat:.4f},{lon:.4f}"] = round(elev_ft, 1)
-                    cache_dirty = True
-                    if elev_ft < MAX_ELEV_FT and round(elev_ft) < MAX_ELEV_FT:
-                        rows.append((round(snow_in, 2), postal, name, state, round(elev_ft), lat, lon))
-            except Exception as e:
-                print(f"Elev skip: {e}")
-                skipped_elev += 1
-            if done % 200 == 0 or done == len(to_lookup):
-                print(f"Elevation progress: {done}/{len(to_lookup)}")
-                if cache_dirty:
-                    save_elev_cache(ELEV_CACHE_PATH, elev_cache)
-                    cache_dirty = False
-finally:
-    if cache_dirty:
-        save_elev_cache(ELEV_CACHE_PATH, elev_cache)
-        print(f"Saved {ELEV_CACHE_PATH} ({len(elev_cache)} cached town elevations).")
+                lats, lons, snow_grid = load_ndfd_snow_grid(tmp_grib_path, now_utc, window_end)
+            finally:
+                if os.path.exists(tmp_grib_path):
+                    os.remove(tmp_grib_path)
+        except Exception as e:
+            print("NDFD GRIB2 error:", e)
+            warnings.append(f"Could not load NDFD GRIB2 snowfall dataset ({html.escape(str(e))}).")
+            ndfd_failed = True
 
-if skipped_elev:
-    warnings.append(f"{skipped_elev} elevation lookup{'s' if skipped_elev != 1 else ''} failed and were skipped.")
+    # 3. Map every town locally against the GRIB2 grid, filter to >= MIN_SNOW_IN first
+    snowy_candidates = []
+    if snow_grid is not None and lats is not None and lons is not None:
+        buckets, step = build_grid_bucket_index(lats, lons, step=0.25)
+        for postal, name, state, lat, lon in places:
+            snow_in = nearest_snow(lat, lon, lats, lons, snow_grid, buckets, step)
+            if snow_in >= MIN_SNOW_IN:
+                snowy_candidates.append((snow_in, postal, name, state, lat, lon))
+        print(f"Found {len(snowy_candidates)} towns with >= {MIN_SNOW_IN} in forecast snow (before elevation filter).")
 
-rows.sort(key=lambda r: r[0], reverse=True)
-top = max([r[0] for r in rows] + [0.01])
+    # 4. Elevation lookup: persistent cache + batched Open-Meteo API + concurrent workers + USGS/NWS fallback
+    elev_cache = load_elev_cache(ELEV_CACHE_PATH)
+    cache_lock = threading.Lock()
+    cache_dirty = False
+    to_lookup = []
+    key_to_items = {}
 
-states_in_rows = sorted({r[3] for r in rows})
-state_options = '<option value="">All states</option>' + "".join(
-    f'<option value="{html.escape(st)}">{html.escape(st)}</option>' for st in states_in_rows
-)
+    for item in snowy_candidates:
+        snow_in, postal, name, state, lat, lon = item
+        key = f"{lat:.4f},{lon:.4f}"
+        if key in elev_cache:
+            elev_ft = elev_cache[key]
+            if elev_ft is not None and elev_ft < MAX_ELEV_FT and round(elev_ft) < MAX_ELEV_FT:
+                rows.append((round(snow_in, 2), postal, name, state, round(elev_ft), lat, lon))
+        else:
+            if key not in key_to_items:
+                key_to_items[key] = []
+                to_lookup.append(item)
+            key_to_items[key].append(item)
 
-trs = []
-for i, (s, z, n, st, e, lat, lon) in enumerate(rows, 1):
-    link = html.escape(f"https://forecast.weather.gov/MapClick.php?lat={lat}&lon={lon}")
-    w = round(s / top * 100)
-    ew = max(3, min(100, round(e / 1000 * 100)))
-    search = html.escape(f"{n} {st} {z}".lower())
-    trs.append(
-        f'<tr data-s="{search}" data-st="{html.escape(st)}" data-e="{e}">'
-        f'<td class="rank">{i}</td>'
-        f'<td class="num snow" data-v="{s}"><span class="bar" style="width:{w}%"></span><span class="val">{s:.1f}<small>in</small></span></td>'
-        f'<td class="zip" data-v="{z}">{z}</td>'
-        f'<td data-v="{html.escape(n.lower())}"><a class="place" href="{link}" target="_blank" rel="noopener">{html.escape(n)}</a><span class="pill">{html.escape(st)}</span></td>'
-        f'<td class="num elev" data-v="{e}"><span class="ev">{e:,} ft</span><span class="meter"><i style="width:{ew}%"></i></span></td>'
-        f'</tr>'
+    hits = len(snowy_candidates) - sum(len(v) for v in key_to_items.values())
+    print(
+        f"Elevation cache hits: {hits}; fetching {len(to_lookup)} unique new towns "
+        f"(batch size={ELEV_BATCH_SIZE}, workers={ELEV_WORKERS})..."
     )
 
-if geonames_failed or ndfd_failed:
-    empty_msg = "Data could not be fully loaded right now due to upstream request failures. Try again later."
-else:
-    empty_msg = f"No low-elevation locations have {MIN_SNOW_IN} in or more of forecast snow in the next {FORECAST_HOURS} hrs. Check back after the next update."
-body = "\n".join(trs) or f'<tr data-s=""><td colspan="5" class="empty">{empty_msg}</td></tr>'
+    fallback_items = []
 
-banner_html = ""
-if warnings:
-    banner_html = '<div class="notice" role="status">' + " ".join(warnings) + "</div>"
+    if to_lookup:
+        batches = list(chunked(to_lookup, ELEV_BATCH_SIZE))
+        t0 = time.monotonic()
+        done_batches = 0
+        try:
+            with ThreadPoolExecutor(max_workers=ELEV_WORKERS) as pool:
+                future_map = {
+                    pool.submit(fetch_open_meteo_batch, batch, {"User-Agent": ua}): batch
+                    for batch in batches
+                }
+                for fut in as_completed(future_map):
+                    batch = future_map[fut]
+                    done_batches += 1
+                    try:
+                        batch_res = fut.result()
+                        with cache_lock:
+                            for item in batch:
+                                key = f"{item[4]:.4f},{item[5]:.4f}"
+                                val = batch_res.get(key)
+                                if val is not None:
+                                    elev_cache[key] = val
+                                    cache_dirty = True
+                                    if val < MAX_ELEV_FT and round(val) < MAX_ELEV_FT:
+                                        for dup in key_to_items[key]:
+                                            s_in, p_code, nm, st, lt, ln = dup
+                                            rows.append((round(s_in, 2), p_code, nm, st, round(val), lt, ln))
+                                else:
+                                    fallback_items.append(item)
+                    except Exception as e:
+                        print(f"Batch {done_batches}/{len(batches)} failed ({e}); queueing {len(batch)} items for fallback.")
+                        fallback_items.extend(batch)
 
-scope_label = state_filter or "Contiguous US (all towns)"
-updated = now_utc.strftime("%b %d, %Y %H:%M UTC")
-window_label = f"Next {FORECAST_HOURS} hrs"
+                    if done_batches % 5 == 0 or done_batches == len(batches):
+                        elapsed = time.monotonic() - t0
+                        print(
+                            f"Batch elevation progress: {done_batches}/{len(batches)} "
+                            f"({elapsed:.1f}s elapsed, {len(fallback_items)} queued for fallback)"
+                        )
+                        if cache_dirty:
+                            with cache_lock:
+                                save_elev_cache(ELEV_CACHE_PATH, elev_cache)
+                                cache_dirty = False
+        finally:
+            if cache_dirty:
+                save_elev_cache(ELEV_CACHE_PATH, elev_cache)
+                cache_dirty = False
 
-if rows:
-    best = rows[0]
-    stats = [
-        (str(len(rows)), "Locations ranked"),
-        (f"{best[0]:.1f} in", "Top snowfall"),
-        (f"{html.escape(best[2])}, {html.escape(best[3])}", "Snowiest place"),
-        (str(len(states_in_rows)), "States covered"),
-    ]
-else:
-    stats = [("0", "Locations ranked"), ("-", "Top snowfall"), ("-", "Snowiest place"), ("0", "States covered")]
-stats_html = "".join(
-    f'<div class="stat"><div class="sv">{v}</div><div class="sl">{l}</div></div>' for v, l in stats
-)
+    # 4b. Single-point fallback only for items missed by batch API
+    if fallback_items:
+        print(f"Running USGS/NWS fallback for {len(fallback_items)} towns (workers={min(ELEV_WORKERS, 8)})...")
+        done_fb = 0
+        try:
+            with ThreadPoolExecutor(max_workers=min(ELEV_WORKERS, 8)) as pool:
+                future_map = {
+                    pool.submit(fetch_single_fallback, item[4], item[5], api_headers): item
+                    for item in fallback_items
+                }
+                for fut in as_completed(future_map):
+                    item = future_map[fut]
+                    done_fb += 1
+                    key = f"{item[4]:.4f},{item[5]:.4f}"
+                    try:
+                        elev_ft = fut.result()
+                        if elev_ft is not None:
+                            with cache_lock:
+                                elev_cache[key] = elev_ft
+                                cache_dirty = True
+                            if elev_ft < MAX_ELEV_FT and round(elev_ft) < MAX_ELEV_FT:
+                                for dup in key_to_items[key]:
+                                    s_in, p_code, nm, st, lt, ln = dup
+                                    rows.append((round(s_in, 2), p_code, nm, st, round(elev_ft), lt, ln))
+                        else:
+                            skipped_elev += len(key_to_items[key])
+                    except Exception as e:
+                        print(f"Elev skip ({key}): {e}")
+                        skipped_elev += len(key_to_items[key])
+
+                    if done_fb % 50 == 0 or done_fb == len(fallback_items):
+                        print(f"Fallback progress: {done_fb}/{len(fallback_items)}")
+                        if cache_dirty:
+                            with cache_lock:
+                                save_elev_cache(ELEV_CACHE_PATH, elev_cache)
+                                cache_dirty = False
+        finally:
+            if cache_dirty:
+                save_elev_cache(ELEV_CACHE_PATH, elev_cache)
+                cache_dirty = False
+
+    print(f"Elevation cache saved: {ELEV_CACHE_PATH} ({len(elev_cache)} total cached coordinates).")
+
+    if skipped_elev:
+        warnings.append(f"{skipped_elev} elevation lookup{'s' if skipped_elev != 1 else ''} failed and were skipped.")
+
+    rows.sort(key=lambda r: r[0], reverse=True)
+    top = max([r[0] for r in rows] + [0.01])
+
+    states_in_rows = sorted({r[3] for r in rows})
+    state_options = '<option value="">All states</option>' + "".join(
+        f'<option value="{html.escape(st)}">{html.escape(st)}</option>' for st in states_in_rows
+    )
+
+    trs = []
+    for i, (s, z, n, st, e, lat, lon) in enumerate(rows, 1):
+        link = html.escape(f"https://forecast.weather.gov/MapClick.php?lat={lat}&lon={lon}")
+        w = round(s / top * 100)
+        ew = max(3, min(100, round(e / 1000 * 100)))
+        search = html.escape(f"{n} {st} {z}".lower())
+        trs.append(
+            f'<tr data-s="{search}" data-st="{html.escape(st)}" data-e="{e}">'
+            f'<td class="rank">{i}</td>'
+            f'<td class="num snow" data-v="{s}"><span class="bar" style="width:{w}%"></span><span class="val">{s:.1f}<small>in</small></span></td>'
+            f'<td class="zip" data-v="{z}">{z}</td>'
+            f'<td data-v="{html.escape(n.lower())}"><a class="place" href="{link}" target="_blank" rel="noopener">{html.escape(n)}</a><span class="pill">{html.escape(st)}</span></td>'
+            f'<td class="num elev" data-v="{e}"><span class="ev">{e:,} ft</span><span class="meter"><i style="width:{ew}%"></i></span></td>'
+            f'</tr>'
+        )
+
+    if geonames_failed or ndfd_failed:
+        empty_msg = "Data could not be fully loaded right now due to upstream request failures. Try again later."
+    else:
+        empty_msg = f"No low-elevation locations have {MIN_SNOW_IN} in or more of forecast snow in the next {FORECAST_HOURS} hrs. Check back after the next update."
+    body = "\n".join(trs) or f'<tr data-s=""><td colspan="5" class="empty">{empty_msg}</td></tr>'
+
+    banner_html = ""
+    if warnings:
+        banner_html = '<div class="notice" role="status">' + " ".join(warnings) + "</div>"
+
+    scope_label = state_filter or "Contiguous US (all towns)"
+    updated = now_utc.strftime("%b %d, %Y %H:%M UTC")
+    window_label = f"Next {FORECAST_HOURS} hrs"
+
+    if rows:
+        best = rows[0]
+        stats = [
+            (str(len(rows)), "Locations ranked"),
+            (f"{best[0]:.1f} in", "Top snowfall"),
+            (f"{html.escape(best[2])}, {html.escape(best[3])}", "Snowiest place"),
+            (str(len(states_in_rows)), "States covered"),
+        ]
+    else:
+        stats = [("0", "Locations ranked"), ("-", "Top snowfall"), ("-", "Snowiest place"), ("0", "States covered")]
+    stats_html = "".join(
+        f'<div class="stat"><div class="sv">{v}</div><div class="sl">{l}</div></div>' for v, l in stats
+    )
+
+    page = (TEMPLATE
+            .replace("__ROWS__", body)
+            .replace("__STATS__", stats_html)
+            .replace("__BANNER__", banner_html)
+            .replace("__STATE_OPTIONS__", state_options)
+            .replace("__TOTAL__", str(len(rows)))
+            .replace("__WINDOW__", window_label)
+            .replace("__SCOPE__", html.escape(scope_label))
+            .replace("__UPDATED__", updated))
+
+    os.makedirs("public", exist_ok=True)
+    with open("public/index.html", "w", encoding="utf-8") as f:
+        f.write(page)
+    print(f"Wrote public/index.html with {len(rows)} rows ({scope_label}, {window_label})")
+
 
 TEMPLATE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -600,17 +738,6 @@ csvBtn.addEventListener('click',()=>{
 renum();
 </script></body></html>"""
 
-page = (TEMPLATE
-        .replace("__ROWS__", body)
-        .replace("__STATS__", stats_html)
-        .replace("__BANNER__", banner_html)
-        .replace("__STATE_OPTIONS__", state_options)
-        .replace("__TOTAL__", str(len(rows)))
-        .replace("__WINDOW__", window_label)
-        .replace("__SCOPE__", html.escape(scope_label))
-        .replace("__UPDATED__", updated))
 
-os.makedirs("public", exist_ok=True)
-with open("public/index.html", "w", encoding="utf-8") as f:
-    f.write(page)
-print(f"Wrote public/index.html with {len(rows)} rows ({scope_label}, {window_label})")
+if __name__ == "__main__":
+    main()
