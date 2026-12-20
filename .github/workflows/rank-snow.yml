@@ -4,6 +4,10 @@ on:
   push:
     branches:
       - main
+    # Only rebuild when the code that produces the site changes.
+    paths:
+      - build.py
+      - .github/workflows/rank-snow.yml
   workflow_dispatch:
     inputs:
       state:
@@ -13,23 +17,18 @@ on:
   schedule:
     - cron: "17 */4 * * *"
 
+# Least privilege by default; the deploy job opts in to what it needs.
 permissions:
   contents: read
-  pages: write
-  id-token: write
-  actions: read
 
 concurrency:
-  group: "pages"
+  group: pages
   cancel-in-progress: false
 
 jobs:
-  build-and-publish:
-    timeout-minutes: 120
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -43,31 +42,41 @@ jobs:
             python=3.12
             grib2io
             numpy
+            scipy
 
       - name: Restore elevation cache
         id: cache-restore
         uses: actions/cache/restore@v4
         with:
           path: elevation_cache.json
-          key: elev-cache-${{ runner.os }}-${{ github.run_id }}
+          # run_attempt keeps the key unique when a run is re-run (caches are immutable).
+          key: elev-cache-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             elev-cache-${{ runner.os }}-
-            elev-cache-
 
       - name: Build snow leaderboard
+        id: build
         shell: bash -el {0}
         env:
           PYTHONUNBUFFERED: "1"
           STATE_FILTER: ${{ inputs.state }}
-          NWS_USER_AGENT: "LowElevationSnowRanker/3.0 (https://github.com/wxcmass/snow-ranker; ryan104@pm.me)"
+          # Optionally override with a repository variable (Settings > Variables) instead of editing this file.
+          NWS_USER_AGENT: ${{ vars.NWS_USER_AGENT || 'LowElevationSnowRanker/3.0 (https://github.com/wxcmass/snow-ranker; ryan104@pm.me)' }}
           ELEV_CACHE_PATH: "elevation_cache.json"
           ELEV_BATCH_SIZE: "100"
           ELEV_WORKERS: "1"
           ELEV_TIMEOUT: "15"
+          # Stop elevation lookups after 15 min and publish what we have (unresolved towns retry next run).
+          ELEV_BUDGET_SECONDS: "900"
+          # If GeoNames/NOAA is down, fail the job so the previous site stays live.
+          # Set to "1" to publish an error page instead.
+          PUBLISH_ON_FAILURE: "0"
         run: python build.py
 
+      # build.py sets cache_changed=true only when it actually wrote new elevations,
+      # so unchanged caches are not re-uploaded every 4 hours.
       - name: Save elevation cache
-        if: always()
+        if: ${{ always() && steps.build.outputs.cache_changed == 'true' }}
         uses: actions/cache/save@v4
         with:
           path: elevation_cache.json
@@ -78,6 +87,17 @@ jobs:
         with:
           path: public
 
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
