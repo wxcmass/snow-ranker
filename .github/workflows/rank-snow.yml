@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   build-and-publish:
-    timeout-minutes: 30
+    timeout-minutes: 120
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -62,7 +62,7 @@ jobs:
           NWS_USER_AGENT: "LowElevationSnowRanker/3.0 (https://github.com/wxcmass/snow-ranker; ryan104@pm.me)"
           ELEV_CACHE_PATH: "elevation_cache.json"
           ELEV_BATCH_SIZE: "100"
-          ELEV_WORKERS: "6"
+          ELEV_WORKERS: "1"
           ELEV_TIMEOUT: "15"
         run: python build.py
 
