@@ -45,11 +45,13 @@ jobs:
             numpy
 
       - name: Restore elevation cache
-        uses: actions/cache@v4
+        id: cache-restore
+        uses: actions/cache/restore@v4
         with:
           path: elevation_cache.json
-          key: elev-cache-${{ github.run_id }}
+          key: elev-cache-${{ runner.os }}-${{ github.run_id }}
           restore-keys: |
+            elev-cache-${{ runner.os }}-
             elev-cache-
 
       - name: Build snow leaderboard
@@ -57,8 +59,19 @@ jobs:
         env:
           PYTHONUNBUFFERED: "1"
           STATE_FILTER: ${{ inputs.state }}
-          NWS_USER_AGENT: "LowElevationSnowRanker/2.0 (https://github.com/wxcmass/snow-ranker; ryan104@pm.me)"
+          NWS_USER_AGENT: "LowElevationSnowRanker/3.0 (https://github.com/wxcmass/snow-ranker; ryan104@pm.me)"
+          ELEV_CACHE_PATH: "elevation_cache.json"
+          ELEV_BATCH_SIZE: "100"
+          ELEV_WORKERS: "6"
+          ELEV_TIMEOUT: "15"
         run: python build.py
+
+      - name: Save elevation cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: elevation_cache.json
+          key: ${{ steps.cache-restore.outputs.cache-primary-key }}
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v4
